@@ -41,7 +41,7 @@ cada requisição roda em sua própria worker thread, chama `get_db()`, obtém u
 
 ## 3. O Que Cada Teste Faz e Como Funciona
 
-### A) `tests/test_inventory_api.py` (Integração, Regras de Negócio e ACID)
+### A) `tests/test_inventory_api.py` (Integração, Regras de Negócio, ACID e Constraints)
 
 1. **`test_health_check`**
    - **Como:** chama `GET /health`.
@@ -51,74 +51,69 @@ cada requisição roda em sua própria worker thread, chama `get_db()`, obtém u
    - **Como:** cria um produto via `POST /products`, tenta criar outro com o mesmo `sku`, repõe `+5` unidades via `PATCH /products/{id}/stock` e lista via `GET /products`.
    - **O que valida:** criação (`201`), proteção de `UNIQUE(sku)` traduzida para `409 Conflict`, soma correta de estoque na reposição e retorno consistente na listagem.
 
-3. **`test_create_order_deducts_stock_and_calculates_total`**
+3. **`test_restock_unknown_product_returns_404`**
+   - **Como:** envia `PATCH /products/999/stock` para um produto inexistente.
+   - **O que valida:** `ProductNotFoundError` traduzido para `404 Not Found`.
+
+4. **`test_create_order_deducts_stock_and_calculates_total`**
    - **Como:** cria um produto (`price_cents=12000`, `stock_quantity=5`), envia `POST /orders` comprando `2` unidades e consulta a linha diretamente no PostgreSQL via `SessionLocal`.
    - **O que valida:** status `201`, `status == "CONFIRMED"`, cálculo de `total_cents == 24000` feito no servidor e estoque persistido igual a `3`.
 
-4. **`test_order_rolls_back_first_item_when_second_item_lacks_stock`**
+5. **`test_create_order_aggregates_duplicate_product_items`**
+   - **Como:** cria um produto com estoque `3`, testa um pedido com itens duplicados somando `2 + 2 = 4` (falha `409`) e depois outro somando `1 + 2 = 3` (sucesso `201`).
+   - **O que valida:** consolidação de quantidades por `product_id`, 1 único `OrderItem` com `quantity == 3` e estoque final igual a `0`.
+
+6. **`test_order_rolls_back_first_item_when_second_item_lacks_stock`**
    - **Como:** cria Produto A (estoque `5`) e Produto B (estoque `1`), envia 1 único `POST /orders` pedindo `2` de A e `2` de B, e inspeciona as tabelas no PostgreSQL após a falha.
    - **O que valida:** resposta `409 Conflict`, estoque do Produto A intacto em `5` (prova do `ROLLBACK` atômico), Produto B em `1` e `0` registros na tabela `orders`.
 
-5. **`test_order_unknown_product_returns_404`**
+7. **`test_order_unknown_product_returns_404`**
    - **Como:** envia `POST /orders` com `product_id=999` inexistente.
    - **O que valida:** o serviço distingue corretamente "produto não existe" (`404 Not Found`) de "estoque insuficiente" (`409 Conflict`), já que ambos retornam `None` no `UPDATE ... RETURNING`.
 
-6. **`test_validation_rejects_invalid_payloads`**
-   - **Como:** envia `POST /products` com `price_cents=-10` e `POST /orders` com `quantity=0`.
+8. **`test_validation_rejects_invalid_payloads`**
+   - **Como:** envia payloads inválidos (`price_cents=-10`, `sku=""`, `stock_quantity=-1`, `PATCH /stock` com `quantity=0`, `items=[]` e `quantity=0` em pedido).
    - **O que valida:** status `422 Unprocessable Entity` barrado na camada Pydantic.
+
+9. **`test_database_check_constraint_blocks_negative_stock`**
+   - **Como:** executa `UPDATE products SET stock_quantity = -1` diretamente via SQLAlchemy.
+   - **O que valida:** o PostgreSQL levanta `IntegrityError` citando `ck_products_stock_non_negative`, comprovando a última linha de defesa no banco.
 
 ### B) `tests/test_orders_concurrency.py` (Concorrência Real e Prevenção de Deadlock)
 
-7. **`test_concurrent_orders_for_last_unit`**
-   - **Como:** cria um produto com `stock_quantity=1` e dispara **10 requisições `POST /orders` simultâneas** tentando comprar `1` unidade.
-   - **O que valida:** exatamente `1` resposta `201 Created`, exatamente `9` respostas `409 Conflict`, `stock_quantity == 0` no banco, `1` `Order` e `1` `OrderItem` salvos.
+10. **`test_concurrent_orders_for_last_unit`**
+    - **Como:** cria um produto com `stock_quantity=1` e dispara **10 requisições `POST /orders` simultâneas** tentando comprar `1` unidade.
+    - **O que valida:** exatamente `1` resposta `201 Created`, exatamente `9` respostas `409 Conflict`, `stock_quantity == 0` no banco, `1` `Order` e `1` `OrderItem` salvos.
 
-8. **`test_concurrent_orders_respect_limited_stock`**
-   - **Como:** cria um produto com `stock_quantity=3` e dispara **10 requisições simultâneas** tentando comprar `1` unidade cada.
-   - **O que valida:** exatamente `3` respostas `201`, `7` respostas `409`, estoque final `0` e exatamente `3` pedidos confirmados.
+11. **`test_concurrent_orders_respect_limited_stock`**
+    - **Como:** cria um produto com `stock_quantity=3` e dispara **10 requisições simultâneas** tentando comprar `1` unidade cada.
+    - **O que valida:** exatamente `3` respostas `201`, `7` respostas `409`, estoque final `0` e exatamente `3` pedidos confirmados.
 
-9. **`test_concurrent_multi_item_orders_do_not_deadlock`**
-   - **Como:** cria Produto A (estoque `4`) e Produto B (estoque `4`) e dispara **8 requisições simultâneas**, metade pedindo `[A, B]` e metade pedindo `[B, A]`.
-   - **O que valida:** nenhuma transação sofre *deadlock* (graças à ordenação por `product_id` em `order_service.py`), exatamente `4` retornam `201`, `4` retornam `409` e ambos os estoques terminam em `0`.
+12. **`test_concurrent_multi_item_orders_do_not_deadlock`**
+    - **Como:** cria Produto A (estoque `4`) e Produto B (estoque `4`) e dispara **8 requisições simultâneas**, metade pedindo `[A, B]` e metade pedindo `[B, A]`.
+    - **O que valida:** nenhuma transação sofre *deadlock* (graças à ordenação por `product_id` em `order_service.py`), exatamente `4` retornam `201`, `4` retornam `409` e ambos os estoques terminam em `0`.
+
+13. **`test_concurrent_restocks_do_not_lose_updates`**
+    - **Como:** cria um produto com `stock_quantity=0` e dispara **10 requisições simultâneas** de `PATCH /products/{id}/stock` somando `+1`.
+    - **O que valida:** todas as `10` retornam `200` e o estoque final no banco é exatamente `10` (sem *Lost Update*).
 
 ---
 
-## 4. O Que Faltou Implementar (Lacunas de Cobertura)
+## 4. O Que Faltou Implementar (Próximas Evoluções)
 
-### Prioridade Alta — Caminhos já existentes no código sem teste ainda
+Todos os caminhos de prioridade alta da aplicação já estão cobertos pelos **13 testes atuais**. Como evoluções futuras para maturidade ainda maior:
 
-1. **Produto repetido no mesmo pedido (`order_service.py`):**
-   - O código agrupa quantidades duplicadas (`quantities_by_product`), mas ainda faltam testes para:
-     - Sucesso: estoque `3`, pedido com `[{"product_id": 1, "quantity": 1}, {"product_id": 1, "quantity": 2}]` → deve baixar `3` e gerar 1 `OrderItem` consolidado com `quantity=3`.
-     - Falha: estoque `3`, pedido com `[{"product_id": 1, "quantity": 2}, {"product_id": 1, "quantity": 2}]` → soma `4 > 3`, deve retornar `409` e manter estoque `3`.
-
-2. **Reposição de estoque em casos de erro (`routes/products.py`):**
-   - `PATCH /products/999/stock` → validar que o `except ProductNotFoundError` devolve `404 Not Found`.
-   - `PATCH /products/{id}/stock` com `{"quantity": 0}` ou `{"quantity": -5}` → validar `422 Unprocessable Entity`.
-
-3. **Validações adicionais de entrada nos schemas (`schemas/`):**
-   - `POST /orders` com `{"items": []}` (`min_length=1`) → `422`.
-   - `POST /products` com `sku=""`, `name=""` ou `stock_quantity=-1` → `422`.
-
-4. **Concorrência na reposição de estoque (`restock_product`):**
-   - Disparar 10 requisições simultâneas de `PATCH /products/{id}/stock` somando `+1` e validar que o estoque final sobe exatamente `+10`, provando ausência de *Lost Update*.
-
-5. **Validação direta da `CheckConstraint` no PostgreSQL:**
-   - Executar um `UPDATE products SET stock_quantity = -1` direto via SQLAlchemy e confirmar que o PostgreSQL levanta `IntegrityError` (`ck_products_stock_non_negative`), provando a última linha de defesa no banco.
-
-### Prioridade Média — Evoluções recomendadas para maturidade
-
-6. **Concorrência mista (compras + reposições simultâneas):**
+1. **Concorrência mista (compras + reposições simultâneas):**
    - Misturar `POST /orders` e `PATCH /products/{id}/stock` no mesmo `asyncio.gather` e conferir a invariante: `estoque_final == estoque_inicial + total_reposto - total_vendido`.
 
-7. **Simulação de falha inesperada durante a transação:**
+2. **Simulação de falha inesperada durante a transação:**
    - Usar `monkeypatch` para forçar erro ao persistir `Order` depois da baixa de estoque e comprovar que `db.rollback()` restaura o estoque mesmo em falhas inesperadas.
 
-8. **Banco de dados isolado para testes:**
+3. **Banco de dados isolado para testes:**
    - Configurar uma `TEST_DATABASE_URL` dedicada (ou banco `inventory_test_db` separado no mesmo container Postgres) para que rodar `pytest` nunca apague dados manuais criados no banco de desenvolvimento.
 
-9. **Relatório automático de cobertura (`pytest-cov`):**
+4. **Relatório automático de cobertura (`pytest-cov`):**
    - Adicionar `pytest-cov` nas dependências `dev` e rodar `pytest --cov=app --cov-report=term-missing` no CI para visualizar exatamente quais linhas e *branches* ficaram sem cobertura.
 
-10. **Teste de concorrência multi-processo / carga:**
-    - Rodar o servidor com múltiplos workers (`uvicorn app.main:app --workers 4`) e disparar rajadas de requisições externas (ex.: script `httpx` ou `k6`/`Locust`) para provar que o controle de concorrência funciona também entre processos independentes.
+5. **Teste de concorrência multi-processo / carga:**
+   - Rodar o servidor com múltiplos workers (`uvicorn app.main:app --workers 4`) e disparar rajadas de requisições externas (ex.: script `httpx` ou `k6`/`Locust`) para provar que o controle de concorrência funciona também entre processos independentes.
